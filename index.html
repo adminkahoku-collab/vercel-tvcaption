@@ -241,10 +241,15 @@ const pauseBtn = document.getElementById('pauseBtn');
 let isPaused = false;
 let pendingSummaries = [];
 let latestInterimText = "";
+let renderTimer = null;
 
 const logsByKey = new Map();
 const sessionStartMs = new Map();
 let arrivalCounter = 0;
+
+function isNearBottom(el, threshold = 80) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
 
 function scrollToBottom() {
   scrollArea.scrollTop = scrollArea.scrollHeight;
@@ -320,28 +325,73 @@ function compareLogEntries(a, b) {
 }
 
 function renderSortedLogs() {
+  const shouldScroll = !isPaused && isNearBottom(scrollArea);
   const entries = Array.from(logsByKey.values()).sort(compareLogEntries);
+
+  const existingDomMap = new Map();
+  Array.from(logContainer.children).forEach((el) => {
+    if (el.dataset.key) {
+      existingDomMap.set(el.dataset.key, el);
+    }
+  });
+
   const fragment = document.createDocumentFragment();
+  const activeKeys = new Set();
 
   for (const entry of entries) {
-    const div = document.createElement('div');
-    div.className = 'log-item';
-    div.dataset.key = entry.key;
+    activeKeys.add(entry.key);
+    let div = existingDomMap.get(entry.key);
 
-    const tsSpan = document.createElement('span');
-    tsSpan.className = 'timestamp';
-    tsSpan.textContent = `[${entry.timeStr}]`;
+    if (!div) {
+      div = document.createElement('div');
+      div.className = 'log-item';
+      div.dataset.key = entry.key;
 
-    const msgSpan = document.createElement('span');
-    msgSpan.textContent = entry.textContent;
+      const tsSpan = document.createElement('span');
+      tsSpan.className = 'timestamp';
 
-    div.appendChild(tsSpan);
-    div.appendChild(msgSpan);
+      const msgSpan = document.createElement('span');
+      msgSpan.className = 'log-text';
+
+      div.appendChild(tsSpan);
+      div.appendChild(msgSpan);
+    }
+
+    const tsSpan = div.querySelector('.timestamp');
+    const msgSpan = div.querySelector('.log-text');
+    const expectedTs = `[${entry.timeStr}]`;
+
+    if (tsSpan.textContent !== expectedTs) {
+      tsSpan.textContent = expectedTs;
+    }
+    if (msgSpan.textContent !== entry.textContent) {
+      msgSpan.textContent = entry.textContent;
+    }
+
     fragment.appendChild(div);
   }
 
-  logContainer.innerHTML = '';
+  existingDomMap.forEach((el, key) => {
+    if (!activeKeys.has(key)) {
+      el.remove();
+    }
+  });
+
   logContainer.appendChild(fragment);
+
+  if (shouldScroll) {
+    scrollToBottom();
+  }
+}
+
+function scheduleRenderLogs() {
+  if (isPaused) return;
+  if (renderTimer !== null) return;
+
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderSortedLogs();
+  }, 150);
 }
 
 function upsertLogRecord(key, data) {
@@ -412,6 +462,10 @@ pauseBtn.addEventListener('click', () => {
   isPaused = !isPaused;
 
   if (!isPaused) {
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
     renderSortedLogs();
     if (pendingSummaries.length > 0) {
       pendingSummaries.forEach(item => appendSummaryElement(item));
@@ -419,7 +473,9 @@ pauseBtn.addEventListener('click', () => {
       scrollSummaryToBottom();
     }
     interimBox.innerText = latestInterimText ? `[発話中...] ${latestInterimText}` : '';
-    scrollToBottom();
+    if (isNearBottom(scrollArea)) {
+      scrollToBottom();
+    }
   }
 
   updatePauseButtonUI();
@@ -430,17 +486,12 @@ const listRef = ref(db, 'transcripts/list');
 
 onChildAdded(listRef, (snapshot) => {
   upsertLogRecord(snapshot.key, snapshot.val());
-  if (!isPaused) {
-    renderSortedLogs();
-    scrollToBottom();
-  }
+  scheduleRenderLogs();
 });
 
 onChildChanged(listRef, (snapshot) => {
   upsertLogRecord(snapshot.key, snapshot.val());
-  if (!isPaused) {
-    renderSortedLogs();
-  }
+  scheduleRenderLogs();
 });
 
 onChildRemoved(listRef, (snapshot) => {
@@ -448,6 +499,10 @@ onChildRemoved(listRef, (snapshot) => {
     logsByKey.delete(snapshot.key);
   }
   if (logsByKey.size === 0) {
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
     sessionStartMs.clear();
     logContainer.innerHTML = '';
     interimBox.innerText = '';
@@ -455,8 +510,8 @@ onChildRemoved(listRef, (snapshot) => {
     pendingSummaries = [];
     latestInterimText = "";
     updatePauseButtonUI();
-  } else if (!isPaused) {
-    renderSortedLogs();
+  } else {
+    scheduleRenderLogs();
   }
 });
 
@@ -467,11 +522,10 @@ onValue(interimRef, (snapshot) => {
   latestInterimText = data ? getLogText(data) : "";
 
   if (!isPaused) {
-    if (latestInterimText) {
-      interimBox.innerText = `[発話中...] ${latestInterimText}`;
+    const shouldScroll = isNearBottom(scrollArea);
+    interimBox.innerText = latestInterimText ? `[発話中...] ${latestInterimText}` : '';
+    if (shouldScroll) {
       scrollToBottom();
-    } else {
-      interimBox.innerText = '';
     }
   }
 });
@@ -512,8 +566,11 @@ onChildAdded(summaryListRef, (snapshot) => {
       pendingSummaries.push(data);
       updatePauseButtonUI();
     } else {
+      const shouldScroll = isNearBottom(summaryScrollArea);
       appendSummaryElement(data);
-      scrollSummaryToBottom();
+      if (shouldScroll) {
+        scrollSummaryToBottom();
+      }
     }
   }
 });
