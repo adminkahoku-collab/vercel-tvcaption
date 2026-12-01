@@ -328,6 +328,16 @@ function renderSortedLogs() {
   const shouldScroll = !isPaused && isNearBottom(scrollArea);
   const entries = Array.from(logsByKey.values()).sort(compareLogEntries);
 
+  // 同一セッション内で「時刻 + 本文」が完全に一致する重複を除外
+  const dedupedEntries = [];
+  const seenSignatures = new Set();
+  for (const entry of entries) {
+    const sig = `${entry.sessionKey}__${entry.timeStr}__${entry.textContent}`;
+    if (seenSignatures.has(sig)) continue;
+    seenSignatures.add(sig);
+    dedupedEntries.push(entry);
+  }
+  
   const existingDomMap = new Map();
   Array.from(logContainer.children).forEach((el) => {
     if (el.dataset.key) {
