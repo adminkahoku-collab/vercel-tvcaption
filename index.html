@@ -98,8 +98,8 @@ h2 {
   font-weight: normal;
 }
 
-.btn-group { 
-  margin-bottom: 10px; 
+.btn-group {
+  margin-bottom: 10px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -200,7 +200,7 @@ button:hover {
     <button id="dlTxtBtn">要約をTXTで保存</button>
     <button id="dlMdBtn">要約をMarkdownで保存</button>
   </div>
-  
+
   <div id="summaryScrollArea">
     <div id="summaryContainer">
       <div id="summaryPlaceholder" class="empty-notice">要約を待機中...</div>
@@ -211,7 +211,7 @@ button:hover {
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-import { getDatabase, ref, onChildAdded, onValue, onChildRemoved } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
+import { getDatabase, ref, onChildAdded, onChildChanged, onChildRemoved, onValue } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
 
 const firebaseConfig = {
   databaseURL: "https://caption-db-cbff9-default-rtdb.asia-southeast1.firebasedatabase.app"
@@ -228,9 +228,15 @@ const summaryScrollArea = document.getElementById('summaryScrollArea');
 const pauseBtn = document.getElementById('pauseBtn');
 
 let isPaused = false;
-let pendingLogs = [];
 let pendingSummaries = [];
 let latestInterimText = "";
+
+// 全確定ログを保持（key -> record）
+const logsByKey = new Map();
+// セッションごとの基準タイムスタンプ（sessionId -> earliestMs）
+const sessionStartMs = new Map();
+// 受信順フォールバック用カウンタ
+let arrivalCounter = 0;
 
 function scrollToBottom() {
   scrollArea.scrollTop = scrollArea.scrollHeight;
@@ -240,24 +246,124 @@ function scrollSummaryToBottom() {
   summaryScrollArea.scrollTop = summaryScrollArea.scrollHeight;
 }
 
-// 1件分の字幕ログを描画
-function appendLogElement(data) {
-  const div = document.createElement('div');
-  div.className = 'log-item';
+function extractNumericTime(data) {
+  const candidates = [data?.timestamp, data?.createdAt, data?.updatedAt];
+  for (const val of candidates) {
+    if (typeof val === 'number' && !Number.isNaN(val)) return val;
+    if (typeof val === 'string' && val.trim() !== '') {
+      const parsed = new Date(val).getTime();
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  return null;
+}
 
-  let timeStr = '';
+function formatTimeLabel(data) {
   if (typeof data.time === 'string' && data.time.trim()) {
-    timeStr = data.time.trim();
-  } else {
-    const rawTime = data.timestamp || data.createdAt || data.updatedAt;
-    const timeObj = rawTime ? new Date(rawTime) : new Date();
-    timeStr = Number.isNaN(timeObj.getTime())
-      ? new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-      : timeObj.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return data.time.trim();
+  }
+  const numMs = extractNumericTime(data);
+  if (numMs !== null) {
+    return new Date(numMs).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  return new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function getLogText(data) {
+  if (data.content) return data.content;
+  if (data.text) return data.speaker ? `【${data.speaker}】${data.text}` : data.text;
+  return "";
+}
+
+function registerSessionOrder(sessionId, numMs) {
+  const sidKey = sessionId || '__default__';
+  const currentMin = sessionStartMs.get(sidKey);
+  if (numMs !== null) {
+    if (currentMin === undefined || numMs < currentMin) {
+      sessionStartMs.set(sidKey, numMs);
+    }
+  } else if (currentMin === undefined) {
+    sessionStartMs.set(sidKey, Number.MAX_SAFE_INTEGER - 1000000 + arrivalCounter);
+  }
+  return sidKey;
+}
+
+function compareLogEntries(a, b) {
+  const aSessionOrder = sessionStartMs.get(a.sessionKey) ?? Number.MAX_SAFE_INTEGER;
+  const bSessionOrder = sessionStartMs.get(b.sessionKey) ?? Number.MAX_SAFE_INTEGER;
+
+  // 異なるセッションの場合はセッション開始・登場順で並べる
+  if (a.sessionKey !== b.sessionKey) {
+    if (aSessionOrder !== bSessionOrder) {
+      return aSessionOrder - bSessionOrder;
+    }
+    return a.sessionKey.localeCompare(b.sessionKey);
   }
 
-  div.innerHTML = `<span class="timestamp">[${timeStr}]</span>${data.content || data.text || ''}`;
-  logContainer.appendChild(div);
+  // 同一セッション内は sid 数値順を最優先
+  if (a.sid !== null && b.sid !== null && a.sid !== b.sid) {
+    return a.sid - b.sid;
+  }
+
+  // sid がない・同じ場合はタイムスタンプ順
+  if (a.numMs !== null && b.numMs !== null && a.numMs !== b.numMs) {
+    return a.numMs - b.numMs;
+  }
+
+  return a.arrivalIndex - b.arrivalIndex;
+}
+
+// 全ログをソートして描画し直す
+function renderSortedLogs() {
+  const entries = Array.from(logsByKey.values()).sort(compareLogEntries);
+  const fragment = document.createDocumentFragment();
+
+  for (const entry of entries) {
+    const div = document.createElement('div');
+    div.className = 'log-item';
+    div.dataset.key = entry.key;
+
+    const tsSpan = document.createElement('span');
+    tsSpan.className = 'timestamp';
+    tsSpan.textContent = `[${entry.timeStr}]`;
+
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = entry.textContent;
+
+    div.appendChild(tsSpan);
+    div.appendChild(msgSpan);
+    fragment.appendChild(div);
+  }
+
+  logContainer.innerHTML = '';
+  logContainer.appendChild(fragment);
+}
+
+function upsertLogRecord(key, data) {
+  if (!key || !data) return;
+  const textContent = getLogText(data);
+  if (!textContent) return;
+
+  const existing = logsByKey.get(key);
+  const arrivalIndex = existing ? existing.arrivalIndex : arrivalCounter++;
+  const numMs = extractNumericTime(data);
+  const sessionKey = registerSessionOrder(data.sessionId, numMs);
+
+  let sid = null;
+  if (data.sid !== undefined && data.sid !== null && data.sid !== '') {
+    const parsedSid = Number(data.sid);
+    if (!Number.isNaN(parsedSid)) sid = parsedSid;
+  }
+
+  logsByKey.set(key, {
+    key,
+    sessionKey,
+    sid,
+    numMs,
+    arrivalIndex,
+    timeStr: formatTimeLabel(data),
+    textContent,
+  });
 }
 
 // 1件分の要約ブロックを描画
@@ -290,8 +396,8 @@ function appendSummaryElement(data) {
 function updatePauseButtonUI() {
   if (isPaused) {
     pauseBtn.classList.add('paused');
-    const totalPending = pendingLogs.length + pendingSummaries.length;
-    const countText = totalPending > 0 ? ` (未読 ${totalPending}件)` : "";
+    const totalPending = pendingSummaries.length;
+    const countText = totalPending > 0 ? ` (未読要約 ${totalPending}件)` : "";
     pauseBtn.innerText = `▶ 更新再開${countText}`;
   } else {
     pauseBtn.classList.remove('paused');
@@ -303,10 +409,7 @@ pauseBtn.addEventListener('click', () => {
   isPaused = !isPaused;
 
   if (!isPaused) {
-    if (pendingLogs.length > 0) {
-      pendingLogs.forEach(item => appendLogElement(item));
-      pendingLogs = [];
-    }
+    renderSortedLogs();
     if (pendingSummaries.length > 0) {
       pendingSummaries.forEach(item => appendSummaryElement(item));
       pendingSummaries = [];
@@ -321,37 +424,45 @@ pauseBtn.addEventListener('click', () => {
 
 // 確定字幕ログ (transcripts/list) の受信
 const listRef = ref(db, 'transcripts/list');
+
 onChildAdded(listRef, (snapshot) => {
-  const data = snapshot.val();
-  if (data && data.content) {
-    if (isPaused) {
-      pendingLogs.push(data);
-      updatePauseButtonUI();
-    } else {
-      appendLogElement(data);
-      scrollToBottom();
-    }
+  upsertLogRecord(snapshot.key, snapshot.val());
+  if (!isPaused) {
+    renderSortedLogs();
+    scrollToBottom();
   }
 });
 
-// ログ消去時のリセット処理
-onChildRemoved(listRef, () => {
-  logContainer.innerHTML = '';
-  interimBox.innerText = '';
-  summaryContainer.innerHTML = '<div id="summaryPlaceholder" class="empty-notice">要約データはまだありません。</div>';
-  intervalBadge.innerText = '（※5分間隔で追加）';
+onChildChanged(listRef, (snapshot) => {
+  upsertLogRecord(snapshot.key, snapshot.val());
+  if (!isPaused) {
+    renderSortedLogs();
+  }
+});
 
-  pendingLogs = [];
-  pendingSummaries = [];
-  latestInterimText = "";
-  updatePauseButtonUI();
+onChildRemoved(listRef, (snapshot) => {
+  if (snapshot.key) {
+    logsByKey.delete(snapshot.key);
+  }
+  if (logsByKey.size === 0) {
+    sessionStartMs.clear();
+    logContainer.innerHTML = '';
+    interimBox.innerText = '';
+    summaryContainer.innerHTML = '<div id="summaryPlaceholder" class="empty-notice">要約データはまだありません。</div>';
+    intervalBadge.innerText = '（※5分間隔で追加）';
+    pendingSummaries = [];
+    latestInterimText = "";
+    updatePauseButtonUI();
+  } else if (!isPaused) {
+    renderSortedLogs();
+  }
 });
 
 // 途中経過 (transcripts/interim) の受信
 const interimRef = ref(db, 'transcripts/interim');
 onValue(interimRef, (snapshot) => {
   const data = snapshot.val();
-  latestInterimText = (data && data.content) ? data.content : "";
+  latestInterimText = data ? getLogText(data) : "";
 
   if (!isPaused) {
     if (latestInterimText) {
@@ -406,8 +517,8 @@ function downloadLog(format) {
   if (format === 'txt') {
     downloadFile(logTexts.join('\n'), `会議字幕ログ_${datePrefix}.txt`, 'text/plain');
   } else if (format === 'md') {
-    const mdContent = `# 会議字幕ログ (${datePrefix})\n\n` + 
-      logTexts.map(t => `- ${t}`).join('\n') + 
+    const mdContent = `# 会議字幕ログ (${datePrefix})\n\n` +
+      logTexts.map(t => `- ${t}`).join('\n') +
       `\n\n---\n*出力日時: ${now.toLocaleString('ja-JP')}*`;
     downloadFile(mdContent, `会議字幕ログ_${datePrefix}.md`, 'text/markdown');
   }
