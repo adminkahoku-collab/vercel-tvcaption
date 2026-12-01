@@ -245,11 +245,18 @@ function appendLogElement(data) {
   const div = document.createElement('div');
   div.className = 'log-item';
 
-  const rawTime = data.timestamp || data.createdAt || data.time;
-  const timeObj = rawTime ? new Date(rawTime) : new Date();
-  const timeStr = timeObj.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  let timeStr = '';
+  if (typeof data.time === 'string' && data.time.trim()) {
+    timeStr = data.time.trim();
+  } else {
+    const rawTime = data.timestamp || data.createdAt || data.updatedAt;
+    const timeObj = rawTime ? new Date(rawTime) : new Date();
+    timeStr = Number.isNaN(timeObj.getTime())
+      ? new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      : timeObj.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
 
-  div.innerHTML = `<span class="timestamp">[${timeStr}]</span>${data.content}`;
+  div.innerHTML = `<span class="timestamp">[${timeStr}]</span>${data.content || data.text || ''}`;
   logContainer.appendChild(div);
 }
 
