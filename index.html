@@ -89,6 +89,7 @@ h2 {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -96,6 +97,14 @@ h2 {
   font-size: 0.8rem;
   color: #aaa;
   font-weight: normal;
+  text-align: right;
+}
+
+.summary-status-bar {
+  font-size: 0.85rem;
+  color: #aaa;
+  margin-bottom: 8px;
+  flex-shrink: 0;
 }
 
 .btn-group {
@@ -194,8 +203,9 @@ button:hover {
 <div id="right-panel">
   <h2>
     <span>会議のAI要約（履歴）</span>
-    <span id="intervalBadge" class="interval-badge">（※5分間隔で追加）</span>
+    <span id="intervalBadge" class="interval-badge">（※定期要約）</span>
   </h2>
+  <div id="summaryStatusBar" class="summary-status-bar">要約ステータス: 待機中</div>
   <div class="btn-group">
     <button id="dlTxtBtn">要約をTXTで保存</button>
     <button id="dlMdBtn">要約をMarkdownで保存</button>
@@ -223,6 +233,7 @@ const logContainer = document.getElementById('logContainer');
 const interimBox = document.getElementById('interimBox');
 const summaryContainer = document.getElementById('summaryContainer');
 const intervalBadge = document.getElementById('intervalBadge');
+const summaryStatusBar = document.getElementById('summaryStatusBar');
 const scrollArea = document.getElementById('scrollArea');
 const summaryScrollArea = document.getElementById('summaryScrollArea');
 const pauseBtn = document.getElementById('pauseBtn');
@@ -231,11 +242,8 @@ let isPaused = false;
 let pendingSummaries = [];
 let latestInterimText = "";
 
-// 全確定ログを保持（key -> record）
 const logsByKey = new Map();
-// セッションごとの基準タイムスタンプ（sessionId -> earliestMs）
 const sessionStartMs = new Map();
-// 受信順フォールバック用カウンタ
 let arrivalCounter = 0;
 
 function scrollToBottom() {
@@ -259,7 +267,7 @@ function extractNumericTime(data) {
 }
 
 function formatTimeLabel(data) {
-  if (typeof data.time === 'string' && data.time.trim()) {
+  if (typeof data?.time === 'string' && data.time.trim()) {
     return data.time.trim();
   }
   const numMs = extractNumericTime(data);
@@ -270,6 +278,7 @@ function formatTimeLabel(data) {
 }
 
 function getLogText(data) {
+  if (!data) return "";
   if (data.content) return data.content;
   if (data.text) return data.speaker ? `【${data.speaker}】${data.text}` : data.text;
   return "";
@@ -292,7 +301,6 @@ function compareLogEntries(a, b) {
   const aSessionOrder = sessionStartMs.get(a.sessionKey) ?? Number.MAX_SAFE_INTEGER;
   const bSessionOrder = sessionStartMs.get(b.sessionKey) ?? Number.MAX_SAFE_INTEGER;
 
-  // 異なるセッションの場合はセッション開始・登場順で並べる
   if (a.sessionKey !== b.sessionKey) {
     if (aSessionOrder !== bSessionOrder) {
       return aSessionOrder - bSessionOrder;
@@ -300,12 +308,10 @@ function compareLogEntries(a, b) {
     return a.sessionKey.localeCompare(b.sessionKey);
   }
 
-  // 同一セッション内は sid 数値順を最優先
   if (a.sid !== null && b.sid !== null && a.sid !== b.sid) {
     return a.sid - b.sid;
   }
 
-  // sid がない・同じ場合はタイムスタンプ順
   if (a.numMs !== null && b.numMs !== null && a.numMs !== b.numMs) {
     return a.numMs - b.numMs;
   }
@@ -313,7 +319,6 @@ function compareLogEntries(a, b) {
   return a.arrivalIndex - b.arrivalIndex;
 }
 
-// 全ログをソートして描画し直す
 function renderSortedLogs() {
   const entries = Array.from(logsByKey.values()).sort(compareLogEntries);
   const fragment = document.createDocumentFragment();
@@ -366,7 +371,6 @@ function upsertLogRecord(key, data) {
   });
 }
 
-// 1件分の要約ブロックを描画
 function appendSummaryElement(data) {
   const placeholder = document.getElementById('summaryPlaceholder');
   if (placeholder) placeholder.remove();
@@ -392,7 +396,6 @@ function appendSummaryElement(data) {
   }
 }
 
-// 一時停止ボタンの表示更新
 function updatePauseButtonUI() {
   if (isPaused) {
     pauseBtn.classList.add('paused');
@@ -422,7 +425,7 @@ pauseBtn.addEventListener('click', () => {
   updatePauseButtonUI();
 });
 
-// 確定字幕ログ (transcripts/list) の受信
+// 確定字幕ログ (transcripts/list)
 const listRef = ref(db, 'transcripts/list');
 
 onChildAdded(listRef, (snapshot) => {
@@ -449,7 +452,6 @@ onChildRemoved(listRef, (snapshot) => {
     logContainer.innerHTML = '';
     interimBox.innerText = '';
     summaryContainer.innerHTML = '<div id="summaryPlaceholder" class="empty-notice">要約データはまだありません。</div>';
-    intervalBadge.innerText = '（※5分間隔で追加）';
     pendingSummaries = [];
     latestInterimText = "";
     updatePauseButtonUI();
@@ -458,7 +460,7 @@ onChildRemoved(listRef, (snapshot) => {
   }
 });
 
-// 途中経過 (transcripts/interim) の受信
+// 途中経過 (transcripts/interim)
 const interimRef = ref(db, 'transcripts/interim');
 onValue(interimRef, (snapshot) => {
   const data = snapshot.val();
@@ -474,7 +476,34 @@ onValue(interimRef, (snapshot) => {
   }
 });
 
-// 要約履歴 (transcripts/summary_list) の追加受信
+// 要約ステータス (transcripts/summary_status)
+const summaryStatusRef = ref(db, 'transcripts/summary_status');
+onValue(summaryStatusRef, (snapshot) => {
+  const statusData = snapshot.val();
+  if (!statusData) return;
+
+  const state = statusData.state || 'idle';
+  const msg = statusData.message || '';
+
+  if (state === 'summarizing') {
+    intervalBadge.innerText = `🔄 ${msg || '要約中...'}`;
+    intervalBadge.style.color = '#ffd54f';
+    summaryStatusBar.innerText = `要約ステータス: 🔄 ${msg || '要約中...'}`;
+    summaryStatusBar.style.color = '#ffd54f';
+  } else if (state === 'error') {
+    intervalBadge.innerText = `⚠️ ${msg || '要約エラー'}`;
+    intervalBadge.style.color = '#ff8a80';
+    summaryStatusBar.innerText = `要約ステータス: ⚠️ ${msg || '要約エラー'}`;
+    summaryStatusBar.style.color = '#ff8a80';
+  } else {
+    intervalBadge.innerText = `（※${msg || '待機中'}）`;
+    intervalBadge.style.color = '#aaa';
+    summaryStatusBar.innerText = `要約ステータス: ${msg || '待機中'}`;
+    summaryStatusBar.style.color = '#00e676';
+  }
+});
+
+// 要約履歴 (transcripts/summary_list)
 const summaryListRef = ref(db, 'transcripts/summary_list');
 onChildAdded(summaryListRef, (snapshot) => {
   const data = snapshot.val();
@@ -489,7 +518,6 @@ onChildAdded(summaryListRef, (snapshot) => {
   }
 });
 
-// 共通ダウンロード処理
 function downloadFile(content, fileName, mimeType) {
   const blob = new Blob([content], { type: `${mimeType};charset=utf-8;` });
   const url = URL.createObjectURL(blob);
@@ -502,7 +530,6 @@ function downloadFile(content, fileName, mimeType) {
   URL.revokeObjectURL(url);
 }
 
-// 字幕ログの保存
 function downloadLog(format) {
   const items = Array.from(logContainer.querySelectorAll('.log-item'));
   if (items.length === 0) {
@@ -524,7 +551,6 @@ function downloadLog(format) {
   }
 }
 
-// 要約履歴の保存（積み上がった全カードを一括出力）
 function downloadSummary(format) {
   const cards = Array.from(summaryContainer.querySelectorAll('.summary-item'));
   if (cards.length === 0) {
