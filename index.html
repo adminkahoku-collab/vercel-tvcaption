@@ -25,6 +25,7 @@ body {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+  position: relative;
 }
 
 /* スクロールエリア共通 */
@@ -65,6 +66,27 @@ body {
 .bottom-spacer {
   height: 60px;
   flex-shrink: 0;
+}
+
+/* 最新へ戻るボタン */
+#jumpToBottomBtn {
+  display: none;
+  position: absolute;
+  right: 22px;
+  bottom: 18px;
+  z-index: 10;
+  padding: 8px 14px;
+  background-color: #1b5e20;
+  border: 1px solid #2e7d32;
+  color: #fff;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  font-weight: bold;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+#jumpToBottomBtn:hover {
+  background-color: #2e7d32;
 }
 
 /* 右パネル：AI要約 */
@@ -130,23 +152,6 @@ button:hover {
   background-color: #444;
 }
 
-/* 一時停止ボタン */
-#pauseBtn {
-  background-color: #1b5e20;
-  border-color: #2e7d32;
-  font-weight: bold;
-}
-#pauseBtn:hover {
-  background-color: #2e7d32;
-}
-#pauseBtn.paused {
-  background-color: #b71c1c;
-  border-color: #e53935;
-}
-#pauseBtn.paused:hover {
-  background-color: #c62828;
-}
-
 /* 積み上げ型要約カードのデザイン */
 .summary-item {
   background: #2a2a2a;
@@ -187,7 +192,6 @@ button:hover {
 <div id="left-panel">
   <h2>リアルタイム字幕</h2>
   <div class="btn-group">
-    <button id="pauseBtn">⏸ 更新を一時停止</button>
     <button id="dlLogTxtBtn">字幕をTXTで保存</button>
     <button id="dlLogMdBtn">字幕をMarkdownで保存</button>
   </div>
@@ -197,6 +201,8 @@ button:hover {
     <div id="interimBox" class="interim"></div>
     <div class="bottom-spacer"></div>
   </div>
+
+  <button id="jumpToBottomBtn" type="button">↓ 最新へ戻る</button>
 </div>
 
 <!-- 右側：AI要約表示＆ダウンロードエリア（履歴積み上げ型） -->
@@ -236,10 +242,8 @@ const intervalBadge = document.getElementById('intervalBadge');
 const summaryStatusBar = document.getElementById('summaryStatusBar');
 const scrollArea = document.getElementById('scrollArea');
 const summaryScrollArea = document.getElementById('summaryScrollArea');
-const pauseBtn = document.getElementById('pauseBtn');
+const jumpToBottomBtn = document.getElementById('jumpToBottomBtn');
 
-let isPaused = false;
-let pendingSummaries = [];
 let latestInterimText = "";
 let renderTimer = null;
 
@@ -251,13 +255,25 @@ function isNearBottom(el, threshold = 80) {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
 }
 
+function updateJumpButtonVisibility() {
+  const hasContent = logContainer.children.length > 0 || Boolean(latestInterimText);
+  jumpToBottomBtn.style.display = hasContent && !isNearBottom(scrollArea) ? 'block' : 'none';
+}
+
 function scrollToBottom() {
   scrollArea.scrollTop = scrollArea.scrollHeight;
+  updateJumpButtonVisibility();
 }
 
 function scrollSummaryToBottom() {
   summaryScrollArea.scrollTop = summaryScrollArea.scrollHeight;
 }
+
+scrollArea.addEventListener('scroll', updateJumpButtonVisibility);
+
+jumpToBottomBtn.addEventListener('click', () => {
+  scrollToBottom();
+});
 
 function extractNumericTime(data) {
   const candidates = [data?.timestamp, data?.createdAt, data?.updatedAt];
@@ -325,19 +341,19 @@ function compareLogEntries(a, b) {
 }
 
 function renderSortedLogs() {
-  const shouldScroll = !isPaused && isNearBottom(scrollArea);
+  const shouldScroll = isNearBottom(scrollArea);
   const entries = Array.from(logsByKey.values()).sort(compareLogEntries);
 
-  // 同一セッション内で「時刻 + 本文」が完全に一致する重複を除外
+  // 日付・時刻・本文が一致する重複を除外
   const dedupedEntries = [];
   const seenSignatures = new Set();
   for (const entry of entries) {
-    const sig = `${entry.sessionKey}__${entry.timeStr}__${entry.textContent}`;
+    const sig = `${entry.dateStr}__${entry.timeStr}__${entry.textContent}`;
     if (seenSignatures.has(sig)) continue;
     seenSignatures.add(sig);
     dedupedEntries.push(entry);
   }
-  
+
   const existingDomMap = new Map();
   Array.from(logContainer.children).forEach((el) => {
     if (el.dataset.key) {
@@ -348,7 +364,7 @@ function renderSortedLogs() {
   const fragment = document.createDocumentFragment();
   const activeKeys = new Set();
 
-  for (const entry of entries) {
+  for (const entry of dedupedEntries) {
     activeKeys.add(entry.key);
     let div = existingDomMap.get(entry.key);
 
@@ -391,11 +407,12 @@ function renderSortedLogs() {
 
   if (shouldScroll) {
     scrollToBottom();
+  } else {
+    updateJumpButtonVisibility();
   }
 }
 
 function scheduleRenderLogs() {
-  if (isPaused) return;
   if (renderTimer !== null) return;
 
   renderTimer = setTimeout(() => {
@@ -413,6 +430,7 @@ function upsertLogRecord(key, data) {
   const arrivalIndex = existing ? existing.arrivalIndex : arrivalCounter++;
   const numMs = extractNumericTime(data);
   const sessionKey = registerSessionOrder(data.sessionId, numMs);
+  const dateStr = typeof data.date === 'string' && data.date.trim() ? data.date.trim() : '';
 
   let sid = null;
   if (data.sid !== undefined && data.sid !== null && data.sid !== '') {
@@ -422,6 +440,7 @@ function upsertLogRecord(key, data) {
 
   logsByKey.set(key, {
     key,
+    dateStr,
     sessionKey,
     sid,
     numMs,
@@ -456,41 +475,6 @@ function appendSummaryElement(data) {
   }
 }
 
-function updatePauseButtonUI() {
-  if (isPaused) {
-    pauseBtn.classList.add('paused');
-    const totalPending = pendingSummaries.length;
-    const countText = totalPending > 0 ? ` (未読要約 ${totalPending}件)` : "";
-    pauseBtn.innerText = `▶ 更新再開${countText}`;
-  } else {
-    pauseBtn.classList.remove('paused');
-    pauseBtn.innerText = "⏸ 更新を一時停止";
-  }
-}
-
-pauseBtn.addEventListener('click', () => {
-  isPaused = !isPaused;
-
-  if (!isPaused) {
-    if (renderTimer !== null) {
-      clearTimeout(renderTimer);
-      renderTimer = null;
-    }
-    renderSortedLogs();
-    if (pendingSummaries.length > 0) {
-      pendingSummaries.forEach(item => appendSummaryElement(item));
-      pendingSummaries = [];
-      scrollSummaryToBottom();
-    }
-    interimBox.innerText = latestInterimText ? `[発話中...] ${latestInterimText}` : '';
-    if (isNearBottom(scrollArea)) {
-      scrollToBottom();
-    }
-  }
-
-  updatePauseButtonUI();
-});
-
 // 確定字幕ログ (transcripts/list)
 const listRef = ref(db, 'transcripts/list');
 
@@ -517,9 +501,8 @@ onChildRemoved(listRef, (snapshot) => {
     logContainer.innerHTML = '';
     interimBox.innerText = '';
     summaryContainer.innerHTML = '<div id="summaryPlaceholder" class="empty-notice">要約データはまだありません。</div>';
-    pendingSummaries = [];
     latestInterimText = "";
-    updatePauseButtonUI();
+    updateJumpButtonVisibility();
   } else {
     scheduleRenderLogs();
   }
@@ -531,12 +514,12 @@ onValue(interimRef, (snapshot) => {
   const data = snapshot.val();
   latestInterimText = data ? getLogText(data) : "";
 
-  if (!isPaused) {
-    const shouldScroll = isNearBottom(scrollArea);
-    interimBox.innerText = latestInterimText ? `[発話中...] ${latestInterimText}` : '';
-    if (shouldScroll) {
-      scrollToBottom();
-    }
+  const shouldScroll = isNearBottom(scrollArea);
+  interimBox.innerText = latestInterimText ? `[発話中...] ${latestInterimText}` : '';
+  if (shouldScroll) {
+    scrollToBottom();
+  } else {
+    updateJumpButtonVisibility();
   }
 });
 
@@ -572,15 +555,10 @@ const summaryListRef = ref(db, 'transcripts/summary_list');
 onChildAdded(summaryListRef, (snapshot) => {
   const data = snapshot.val();
   if (data && data.text) {
-    if (isPaused) {
-      pendingSummaries.push(data);
-      updatePauseButtonUI();
-    } else {
-      const shouldScroll = isNearBottom(summaryScrollArea);
-      appendSummaryElement(data);
-      if (shouldScroll) {
-        scrollSummaryToBottom();
-      }
+    const shouldScroll = isNearBottom(summaryScrollArea);
+    appendSummaryElement(data);
+    if (shouldScroll) {
+      scrollSummaryToBottom();
     }
   }
 });
